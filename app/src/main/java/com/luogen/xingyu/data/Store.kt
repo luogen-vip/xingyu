@@ -4,6 +4,8 @@ import android.content.Context
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.decodeFromJsonElement
 import java.io.File
 import java.security.MessageDigest
 
@@ -36,6 +38,7 @@ object Store {
         encodeDefaults = true
         prettyPrint = false
         isLenient = true
+        coerceInputValues = true
     }
 
     @Volatile private var appContext: Context? = null
@@ -142,8 +145,17 @@ object Store {
     @Synchronized
     fun loadMessages(accountId: String, convId: String): List<Message> {
         val f = messageFile(accountId, convId)
+        if (!f.exists()) return emptyList()
+        val raw = runCatching { f.readText() }.getOrNull() ?: return emptyList()
+        runCatching { json.decodeFromString<List<Message>>(raw) }.getOrNull()?.let { return it }
+        // 整份解析失败时逐条抢救，避免一个坏字段导致整段聊天记录“消失”
         return runCatching {
-            if (f.exists()) json.decodeFromString<List<Message>>(f.readText()) else emptyList()
+            val arr = json.parseToJsonElement(raw).jsonArray
+            val good = arr.mapNotNull { el ->
+                runCatching { json.decodeFromJsonElement<Message>(el) }.getOrNull()
+            }
+            if (good.isNotEmpty()) saveMessages(accountId, convId, good)
+            good
         }.getOrDefault(emptyList())
     }
 

@@ -25,12 +25,32 @@ class SyncService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var watchdog: Job? = null
     private var collector: Job? = null
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
         Engine.ensureInit(this)
-        startForeground(NOTIFICATION_ID, buildNotification(Engine.connection.value))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                buildNotification(Engine.connection.value),
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, buildNotification(Engine.connection.value))
+        }
+        acquireWakeLock()
         startWatchdog()
+    }
+
+    private fun acquireWakeLock() {
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "XingYu:sync").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -57,11 +77,15 @@ class SyncService : Service() {
             while (true) {
                 delay(20000)
                 val account = Engine.activeAccount.value ?: continue
-                if (Engine.connection.value == ConnState.DISCONNECTED || Engine.connection.value == ConnState.ERROR) {
+                val state = Engine.connection.value
+                val now = System.currentTimeMillis()
+                if (state != ConnState.CONNECTED && state != ConnState.CONNECTING) {
                     delay(3000)
                     if (Engine.connection.value != ConnState.CONNECTED) {
-                        runCatching { Engine.reconnect() }
+                        runCatching { Engine.onForeground() }
                     }
+                } else if (state == ConnState.CONNECTING) {
+                    runCatching { Engine.watchdogCheck() }
                 }
             }
         }
@@ -94,6 +118,8 @@ class SyncService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        // 先把聊天记录同步落盘，再从最近任务划掉也不会丢消息
+        runCatching { Engine.flushNow() }
         scheduleRestart()
         super.onTaskRemoved(rootIntent)
     }
@@ -115,6 +141,8 @@ class SyncService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { Engine.flushNow() }
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
         scope.cancel()
         super.onDestroy()
     }

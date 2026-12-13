@@ -81,6 +81,10 @@ object Engine {
     var backend: Backend? = null
         private set
     private var activeBackendAccountId: String = ""
+    private var connectJob: kotlinx.coroutines.Job? = null
+    private var connectGeneration = 0
+    @Volatile private var lastConnectStart = 0L
+    private val dirtyMessages = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
 
     val call = CallManager()
 
@@ -158,7 +162,11 @@ object Engine {
     }
 
     private fun connectAccount(account: Account) {
-        scope.launch {
+        connectJob?.cancel()
+        val generation = ++connectGeneration
+        _connection.value = ConnState.CONNECTING
+        lastConnectStart = System.currentTimeMillis()
+        connectJob = scope.launch {
             runCatching { backend?.disconnect() }
             messageFlows.clear()
             loadedConvs.clear()
@@ -175,11 +183,14 @@ object Engine {
             val b = createBackend(account.protocol)
             backend = b
             try {
-                b.connect(account)
+                kotlinx.coroutines.withTimeout(45000) { b.connect(account) }
+                if (generation != connectGeneration) return@launch
                 _connection.value = ConnState.CONNECTED
                 runCatching { b.setPresence(account.status) }
             } catch (e: Exception) {
+                if (generation != connectGeneration) return@launch
                 _connection.value = ConnState.ERROR
+                runCatching { b.disconnect() }
             }
         }
     }
@@ -188,13 +199,46 @@ object Engine {
         val account = _activeAccount.value ?: return
         if (!activeBackendAccountId.equals(account.id)) {
             connectAccount(account)
-        } else {
-            scope.launch {
-                _connection.value = ConnState.CONNECTING
+        } else if (_connection.value != ConnState.CONNECTING) {
+            connectJob?.cancel()
+            val generation = ++connectGeneration
+            _connection.value = ConnState.CONNECTING
+            lastConnectStart = System.currentTimeMillis()
+            connectJob = scope.launch {
                 runCatching { backend?.disconnect() }
-                runCatching { backend?.connect(account) }
+                try {
+                    kotlinx.coroutines.withTimeout(45000) { backend?.connect(account) }
+                    if (generation != connectGeneration) return@launch
+                    _connection.value = ConnState.CONNECTED
+                    runCatching { backend?.setPresence(account.status) }
+                } catch (e: Exception) {
+                    if (generation != connectGeneration) return@launch
+                    _connection.value = ConnState.ERROR
+                }
             }
         }
+    }
+
+    /** 回到前台时调用：只在确实没连上时重连，避免每次切换应用都打断连接 */
+    fun onForeground() {
+        val account = _activeAccount.value ?: return
+        val state = _connection.value
+        val now = System.currentTimeMillis()
+        when {
+            state == ConnState.CONNECTED -> Unit
+            state == ConnState.CONNECTING && now - lastConnectStart < 30000 -> Unit
+            else -> reconnect()
+        }
+    }
+
+    /** 供前台服务看门狗调用：处理卡在 CONNECTING 的情况 */
+    fun watchdogCheck() {
+        val account = _activeAccount.value ?: return
+        val state = _connection.value
+        val now = System.currentTimeMillis()
+        if (state == ConnState.CONNECTED) return
+        if (state == ConnState.CONNECTING && now - lastConnectStart < 30000) return
+        reconnect()
     }
 
     private fun sort(list: List<Conversation>): List<Conversation> =
@@ -202,15 +246,34 @@ object Engine {
             .thenByDescending { it.lastTs })
 
     fun messages(convId: String): StateFlow<List<Message>> {
-        val flow = messageFlows.getOrPut(convId) {
-            val accountId = convIdAccount(convId)
-            val loaded = if (accountId.isNotEmpty() && !loadedConvs.containsKey(convId)) {
-                Store.loadMessages(accountId, convId)
-            } else emptyList()
-            MutableStateFlow(loaded.sortedBy { it.ts })
+        val flow = messageFlows.getOrPut(convId) { MutableStateFlow(emptyList()) }
+        if (flow.value.isEmpty() && !loadedConvs.containsKey(convId)) {
+            val disk = readDiskMessages(convId)
+            if (disk.isNotEmpty()) flow.value = disk
+            if (convIdAccount(convId).isNotEmpty()) loadedConvs[convId] = true
         }
-        loadedConvs[convId] = true
         return flow
+    }
+
+    private fun readDiskMessages(convId: String): List<Message> {
+        val accountId = convIdAccount(convId)
+        if (accountId.isEmpty()) return emptyList()
+        val disk = Store.loadMessages(accountId, convId)
+        return disk.map { m ->
+            if (m.state == MsgState.SENDING) m.copy(state = MsgState.FAILED) else m
+        }.sortedBy { it.ts }
+    }
+
+    /** 打开会话时强制与磁盘对一次账，防止早期异步加载失败导致“历史消失” */
+    fun reloadHistory(convId: String) {
+        val disk = readDiskMessages(convId)
+        if (disk.isEmpty()) return
+        val flow = flowFor(convId)
+        val memory = flow.value
+        if (memory.size >= disk.size && memory.isNotEmpty()) return
+        val merged = (disk + memory).distinctBy { it.id }.sortedBy { it.ts }
+        flow.value = merged
+        loadedConvs[convId] = true
     }
 
     private fun convIdAccount(convId: String): String {
@@ -240,16 +303,46 @@ object Engine {
 
     private fun persistMessages(convId: String) {
         val accountId = convIdAccount(convId)
-        if (accountId.isEmpty()) return
+        if (accountId.isEmpty()) {
+            dirtyMessages.add(convId)
+            return
+        }
         val list = flowFor(convId).value
-        scope.launch { Store.saveMessages(accountId, convId, list) }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            scope.launch { Store.saveMessages(accountId, convId, list) }
+        } else {
+            Store.saveMessages(accountId, convId, list)
+        }
+        dirtyMessages.remove(convId)
     }
 
     private fun persistConversations() {
         val accountId = activeBackendAccountId
         if (accountId.isEmpty()) return
         val list = _conversations.value
-        scope.launch { Store.saveConversations(accountId, list) }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            scope.launch { Store.saveConversations(accountId, list) }
+        } else {
+            Store.saveConversations(accountId, list)
+        }
+    }
+
+    /** 进程可能被系统回收前，把所有内存状态同步落盘 */
+    fun flushNow() {
+        runCatching {
+            kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                val accountId = activeBackendAccountId
+                if (accountId.isEmpty()) return@runBlocking
+                messageFlows.forEach { (convId, flow) ->
+                    val owner = convIdAccount(convId).ifEmpty { accountId }
+                    Store.saveMessages(owner, convId, flow.value)
+                }
+                dirtyMessages.clear()
+                Store.saveConversations(accountId, _conversations.value)
+                Store.saveContacts(accountId, _contacts.value)
+                Store.saveMoments(accountId, _moments.value)
+            }
+        }
     }
 
     private fun handleEvent(event: ChatEvent) {

@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,6 +63,18 @@ class MainActivity : ComponentActivity() {
         }
         handleCallIntent(intent)
         intent?.getStringExtra("convId")?.let { NotificationRouter.convId.value = it }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        runCatching { Engine.ensureInit(this) }
+        runCatching { Engine.onForeground() }
+        runCatching { SyncService.start(this) }
+    }
+
+    override fun onStop() {
+        runCatching { Engine.flushNow() }
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -159,7 +172,7 @@ private fun XingYuRoot() {
 
 @Composable
 private fun MainShell(nav: NavHostController) {
-    var tab by remember { mutableIntStateOf(0) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
     val conversations by Engine.conversations.collectAsStateWithLifecycle()
     val conn by Engine.connection.collectAsStateWithLifecycle()
     val unread = conversations.sumOf { it.unread }

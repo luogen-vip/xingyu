@@ -223,11 +223,19 @@ class XmppBackend(private val context: Context) : Backend {
                 emit(ChatEvent(EventType.CONNECTION, value = "error:${e?.message ?: "连接中断"}"))
             }
 
-            override fun authenticated(connection: XMPPConnection, resumed: Boolean) {}
+            override fun authenticated(connection: XMPPConnection, resumed: Boolean) {
+                connected = true
+                emit(ChatEvent(EventType.CONNECTION, value = "connected"))
+                if (featuresReady) {
+                    runCatching { refreshRoster() }
+                }
+            }
         })
         runCatching {
-            org.jivesoftware.smack.ReconnectionManager.getInstanceFor(conn)
-                .addReconnectionListener(object : org.jivesoftware.smack.ReconnectionListener {
+            val rm = org.jivesoftware.smack.ReconnectionManager.getInstanceFor(conn)
+            rm.enableAutomaticReconnection()
+            rm.setReconnectionPolicy(org.jivesoftware.smack.ReconnectionManager.ReconnectionPolicy.RANDOM_INCREASING_DELAY)
+            rm.addReconnectionListener(object : org.jivesoftware.smack.ReconnectionListener {
                 override fun reconnectingIn(seconds: Int) {
                     emit(ChatEvent(EventType.CONNECTION, value = "reconnecting"))
                 }
@@ -249,10 +257,22 @@ class XmppBackend(private val context: Context) : Backend {
             throw mapError(e)
         }
         setupFeatures(conn)
+        featuresReady = true
     }
+
+    @Volatile private var featuresReady = false
 
     private fun setupFeatures(conn: XMPPTCPConnection) {
         runCatching { ReconnectionManager.getInstanceFor(conn).enableAutomaticReconnection() }
+        // XEP-0199 心跳，避免服务器/NAT 因长时间无流量掐断连接
+        runCatching {
+            val ping = org.jivesoftware.smackx.ping.PingManager.getInstanceFor(conn)
+            ping.setPingInterval(45)
+            ping.registerPingFailedListener {
+                emit(ChatEvent(EventType.CONNECTION, value = "reconnecting"))
+                runCatching { conn.disconnect() }
+            }
+        }
         val roster = Roster.getInstanceFor(conn)
         roster.subscriptionMode = Roster.SubscriptionMode.manual
         runCatching {
@@ -532,6 +552,7 @@ class XmppBackend(private val context: Context) : Backend {
 
     override fun disconnect() {
         connected = false
+        featuresReady = false
         runCatching { connection?.disconnect() }
         connection = null
         emit(ChatEvent(EventType.CONNECTION, value = "disconnected"))

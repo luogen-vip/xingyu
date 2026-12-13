@@ -138,21 +138,23 @@ class MatrixBackend : Backend {
 
     private suspend fun syncLoop() {
         var backoff = 1000L
+        var failures = 0
         while (active && scope.isActive) {
             try {
                 val res = api?.sync(since, 30000) ?: break
                 backoff = 1000L
+                failures = 0
                 emit(ChatEvent(EventType.CONNECTION, value = "connected"))
                 processSync(res)
                 res["next_batch"]?.jsonPrimitive?.contentOrNull?.let { since = it }
-            } catch (e: BackendException) {
-                if (!active) break
-                emit(ChatEvent(EventType.CONNECTION, value = "error:${e.message}"))
-                delay(backoff)
-                backoff = (backoff * 2).coerceAtMost(30000L)
             } catch (e: Exception) {
                 if (!active) break
-                emit(ChatEvent(EventType.CONNECTION, value = "reconnecting"))
+                failures++
+                if (failures >= 4) {
+                    emit(ChatEvent(EventType.CONNECTION, value = "error:${e.message ?: "网络异常"}"))
+                } else {
+                    emit(ChatEvent(EventType.CONNECTION, value = "reconnecting"))
+                }
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(30000L)
             }

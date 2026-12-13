@@ -85,8 +85,10 @@ fun ConversationScreen(nav: NavHostController, convId: String) {
     var recordSeconds by remember { mutableIntStateOf(0) }
     val recorder = remember { AudioRecorder(context) }
 
+    val latestInput by rememberUpdatedState(input)
     LaunchedEffect(convId) {
         Engine.openConversation(convId)
+        Engine.reloadHistory(convId)
         conv?.let { input = it.draft }
     }
     DisposableEffect(convId) {
@@ -94,7 +96,7 @@ fun ConversationScreen(nav: NavHostController, convId: String) {
             Engine.closeConversation()
             Engine.setTyping(convId, false)
             val c = Engine.conversation(convId)
-            if (c != null) Engine.updateConversation(c.copy(draft = input))
+            if (c != null) Engine.updateConversation(c.copy(draft = latestInput))
         }
     }
     LaunchedEffect(messages.size) {

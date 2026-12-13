@@ -46,6 +46,7 @@ fun ChatListScreen(nav: NavHostController) {
     var menuFor by remember { mutableStateOf<Conversation?>(null) }
     var deleteFor by remember { mutableStateOf<Conversation?>(null) }
     var showAddMenu by remember { mutableStateOf(false) }
+    var showAddFriend by remember { mutableStateOf(false) }
     var showStartChat by remember { mutableStateOf(false) }
 
     val filtered = conversations.filter {
@@ -106,10 +107,14 @@ fun ChatListScreen(nav: NavHostController) {
                     DropdownMenuItem(
                         text = { Text("添加好友") },
                         leadingIcon = { Icon(Icons.Outlined.PersonAdd, contentDescription = null) },
-                        onClick = { showAddMenu = false; nav.navigate("main") }
+                        onClick = { showAddMenu = false; showAddFriend = true }
                     )
                 }
             }
+        }
+
+        if (showAddFriend) {
+            UserSearchDialog(nav) { showAddFriend = false }
         }
 
         if (searchMode) {
