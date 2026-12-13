@@ -39,6 +39,10 @@ import com.luogen.xingyu.ui.screens.*
 import com.luogen.xingyu.ui.theme.Brand
 import com.luogen.xingyu.ui.theme.XingYuTheme
 
+object NotificationRouter {
+    val convId = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+}
+
 class MainActivity : ComponentActivity() {
     private val notifPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -57,11 +61,13 @@ class MainActivity : ComponentActivity() {
             }
         }
         handleCallIntent(intent)
+        intent?.getStringExtra("convId")?.let { NotificationRouter.convId.value = it }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleCallIntent(intent)
+        intent.getStringExtra("convId")?.let { NotificationRouter.convId.value = it }
     }
 
     private fun handleCallIntent(intent: Intent?) {
@@ -88,6 +94,18 @@ private fun XingYuRoot() {
 
     LaunchedEffect(accounts.isNotEmpty()) {
         if (accounts.isNotEmpty()) SyncService.start(context)
+    }
+
+    LaunchedEffect(Unit) {
+        NotificationRouter.convId.collect { id ->
+            if (!id.isNullOrEmpty()) {
+                NotificationRouter.convId.value = null
+                if (accounts.isNotEmpty()) {
+                    Engine.openConversation(id)
+                    nav.navigate("chat/${android.net.Uri.encode(id)}")
+                }
+            }
+        }
     }
 
     Box(Modifier.fillMaxSize()) {
