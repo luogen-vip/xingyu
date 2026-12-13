@@ -118,7 +118,7 @@ fun CallOverlay() {
                     .clip(RoundedCornerShape(12.dp))
                     .background(Color.Black)
             ) {
-                if (!cameraOff) {
+                if (!cameraOff && Engine.call.eglBase != null) {
                     AndroidView(
                         factory = { ctx ->
                             SurfaceViewRenderer(ctx).apply {

@@ -127,6 +127,10 @@ fun ConversationScreen(nav: NavHostController, convId: String) {
         replyTo = null
     }
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+    val stickerPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) Engine.sendSticker(convId, uri)
+        replyTo = null
+    }
     val locationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
             runCatching {
@@ -729,12 +733,11 @@ fun ConversationScreen(nav: NavHostController, convId: String) {
         }
     }
 
-    if (showStickerPicker) {
-        val stickerPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-            if (uri != null) Engine.sendSticker(convId, uri)
+    LaunchedEffect(showStickerPicker) {
+        if (showStickerPicker) {
+            showStickerPicker = false
+            stickerPicker.launch("image/*")
         }
-        LaunchedEffect(Unit) { stickerPicker.launch("image/*") }
-        LaunchedEffect(Unit) { showStickerPicker = false }
     }
 
     if (showCardPicker) {
